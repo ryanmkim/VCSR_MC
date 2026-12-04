@@ -20,6 +20,8 @@
 #   --gpu <n>           GPU index if not bound by scheduler (default: 0)
 #   --tag <name>        output tag (default: MI300A_repro)
 #   --skip-build        reuse existing build/spmm_vcsr
+#   --build-only        build build/spmm_vcsr and exit (for custom runs with run.sh)
+#   --fp64              also run FP64: vcsr_mc_fp64 and vcsr_mc_fp64_staged vs FP64 rocSPARSE
 #   -h, --help          show this help
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -37,8 +39,10 @@ REPS="${REPS:-3}"
 GPU="${GPU:-0}"
 TAG="${TAG:-MI300A_repro}"
 SKIP_BUILD=0
+BUILD_ONLY=0
+FP64=0
 
-usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; }
 need() { [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }; }
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -52,6 +56,8 @@ while [ $# -gt 0 ]; do
     --gpu)        need "$@"; GPU="$2"; shift 2 ;;
     --tag)        need "$@"; TAG="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
+    --build-only) BUILD_ONLY=1; shift ;;
+    --fp64)       FP64=1; shift ;;
     -h|--help)    usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -61,7 +67,7 @@ for tool in python3 cmake "$ROCM_PATH/bin/amdclang++" strings; do
   command -v "$tool" >/dev/null || { echo "missing prerequisite: $tool" >&2; exit 2; }
 done
 [ -f "$CORPUS" ]       || { echo "missing corpus: $CORPUS" >&2; exit 2; }
-[ -d "$MATRICES/mtx" ] || { echo "missing matrix directory: $MATRICES/mtx (stage SuiteSparse matrices first)" >&2; exit 2; }
+[ "$BUILD_ONLY" -eq 1 ] || [ -d "$MATRICES/mtx" ] || { echo "missing matrix directory: $MATRICES/mtx (stage SuiteSparse matrices first)" >&2; exit 2; }
 
 mkdir -p logs
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -76,7 +82,7 @@ PROV="logs/repro_${TAG}_${STAMP}_env.txt"
   echo "rocsparse:  $(readlink -f "$ROCM_PATH/lib/librocsparse.so" 2>/dev/null || echo unknown)"
   echo "hipsparse:  $(readlink -f "$ROCM_PATH/lib/libhipsparse.so" 2>/dev/null || echo unknown)"
   echo "corpus:     $CORPUS ($(($(wc -l < "$CORPUS")-1)) matrices)"
-  echo "config:     O={$OS} segw={$SEGW} tileK={$TILEK} reps=$REPS gpu=$GPU"
+  echo "config:     O={$OS} segw={$SEGW} tileK={$TILEK} reps=$REPS gpu=$GPU fp64=$FP64"
   echo "--- rocm-smi ---"
   rocm-smi --showproductname --showclocks --showpids 2>/dev/null || true
 } | tee "$PROV"
@@ -94,6 +100,14 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   grep -q "HAVE_ROCSPARSE_NATIVE" build/CMakeFiles/spmm_vcsr.dir/flags.make 2>/dev/null \
     || { echo "ERROR: built without native rocSPARSE (librocsparse-dev required)" >&2; exit 1; }
 fi
+if [ "$BUILD_ONLY" -eq 1 ]; then
+  [ -x build/spmm_vcsr ] || { echo "ERROR: build/spmm_vcsr was not built" >&2; exit 1; }
+  echo "### built build/spmm_vcsr"
+  exit 0
+fi
+
+ALGOS_RUN="rocsparse rocsparse_fp16 vcsr_mc vcsr_mc_fp32"
+if [ "$FP64" -eq 1 ]; then ALGOS_RUN="$ALGOS_RUN rocsparse_fp64 vcsr_mc_fp64 vcsr_mc_fp64_staged"; fi
 
 # 1. CPU-oracle correctness smoke test on aligned & unaligned widths before timing.
 SMOKE_MTX="$(find "$MATRICES/mtx" -maxdepth 1 -name 'enron.mtx' | head -1)"
@@ -104,13 +118,14 @@ SMOKE_CACHE=""
 [ "$CACHE_DIR" != none ] && SMOKE_CACHE="$CACHE_DIR"
 echo "### CPU-oracle correctness check on $(basename "$SMOKE_MTX")"
 HIP_VISIBLE_DEVICES="$GPU" VCSR_MTX_CACHE="$SMOKE_CACHE" ./build/spmm_vcsr --mtx "$SMOKE_MTX" \
-  --algo rocsparse,rocsparse_fp16,vcsr_mc,vcsr_mc_fp32 \
+  --algo "$(echo $ALGOS_RUN | tr ' ' ',')" \
   --rocsparse-alg hipsparse,row_split,nnz_split,merge_path \
   --O 129 --segw auto --tileK 256 --repeat 2 --warmup 1 --check cpu
 
 # 2. Run the full matched-precision benchmark via run.sh.
 ./run.sh --gpu "$GPU" --tag "$TAG" --corpus "$CORPUS" --matrices "$MATRICES" \
-         --cache-dir "$CACHE_DIR" --segw "$SEGW" --tileK "$TILEK" --O "$OS" --reps "$REPS"
+         --cache-dir "$CACHE_DIR" --segw "$SEGW" --tileK "$TILEK" --O "$OS" --reps "$REPS" \
+         --algos "$ALGOS_RUN"
 
 # 3. Verify zero validation failures and print size-bucketed + conversion summary.
 python3 - "$CORPUS" "$TAG" <<'PY'
@@ -142,6 +157,8 @@ for p in csvs:
     for cand, rrow, rnnz in [
         ("vcsr_mc", "rocsparse_fp16_row_split", "rocsparse_fp16_nnz_split"),
         ("vcsr_mc_fp32", "rocsparse_row_split", "rocsparse_nnz_split"),
+        ("vcsr_mc_fp64", "rocsparse_fp64_row_split", "rocsparse_fp64_nnz_split"),
+        ("vcsr_mc_fp64_staged", "rocsparse_fp64_row_split", "rocsparse_fp64_nnz_split"),
     ]:
         for bname, pred in [("all", lambda n: True), ("<100k", lambda n: n<100_000),
                             ("100k-1M", lambda n: 100_000<=n<1_000_000), (">=1M", lambda n: n>=1_000_000)]:
@@ -149,10 +166,10 @@ for p in csvs:
             if not ms: continue
             sr = gm([mt[m][rrow]/mt[m][cand] for m in ms if rrow in mt[m]])
             sn = gm([mt[m][rnnz]/mt[m][cand] for m in ms])
-            print(f"  {cand:13s} [{bname:7s}, n={len(ms):3d}]: vs row_split={sr:.2f}x | vs nnz_split={sn:.2f}x")
+            print(f"  {cand:19s} [{bname:7s}, n={len(ms):3d}]: vs row_split={sr:.2f}x | vs nnz_split={sn:.2f}x")
         convs = [mc[m][cand] for m in mc if cand in mc[m]]
         if convs:
-            print(f"  {cand:13s} convert_ms: median={med(convs):.2f} ms, max={max(convs):.1f} ms")
+            print(f"  {cand:19s} convert_ms: median={med(convs):.2f} ms, max={max(convs):.1f} ms")
 if bad > 0:
     sys.exit(f"ERROR: {bad} validation failures detected")
 print("\nALL VALIDATION CHECKS PASSED.")

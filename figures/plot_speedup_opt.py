@@ -36,15 +36,17 @@ def geomean(xs):
 
 
 configs = {}
-for f in sorted(glob.glob(os.path.join(RES, 'results300_*_opt_SautoT*_O*.csv'))):
-    m = re.search(r'_SautoT(\d+)_O(\d+)\.csv$', f)
+for f in sorted(glob.glob(os.path.join(RES, 'results300_*_SautoT*_O*.csv'))):
+    m = re.search(r'_SautoT(\d+)_O(\d+)\.csv$', f)   # skips _raw / _rerun files
     if not m:
         continue
     Tk, O = map(int, m.groups())
+    if (O, Tk) in configs:
+        print(f'warning: several S=auto files for O={O}, T_k={Tk}; using {f}', file=sys.stderr)
     configs[(O, Tk)] = load_times(f)
 
 if not configs:
-    sys.exit(f'no optimized results CSVs in {RES}')
+    sys.exit(f'no S=auto results CSVs (results300_*_SautoT*_O*.csv) in {RES}')
 
 os.makedirs(OUT, exist_ok=True)
 ordered = sorted(configs.keys())

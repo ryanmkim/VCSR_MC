@@ -9,14 +9,18 @@
 #include <string>
 #include <vector>
 
-struct COO {
+template<class Scalar>
+struct MatrixMarketCOO {
     int M{0}, N{0};
     std::vector<int> rows, cols;
-    std::vector<float> vals;
+    std::vector<Scalar> vals;
 };
 
+using COO = MatrixMarketCOO<float>;
+
 // Matrix Market coordinates are one-based; the banner defines value/symmetry rules.
-inline COO read_matrix_market_coo(const std::string& path) {
+template<class Scalar = float>
+inline MatrixMarketCOO<Scalar> read_matrix_market_coo(const std::string& path) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("Failed to open MTX: " + path);
     std::string line, magic, object, layout, field, symmetry;
@@ -44,9 +48,9 @@ inline COO read_matrix_market_coo(const std::string& path) {
         throw std::runtime_error("Invalid or unsupported MTX dimensions/nnz");
     if (symmetry != "general" && m != n)
         throw std::runtime_error("Symmetric MTX must be square");
-    COO coo;
+    MatrixMarketCOO<Scalar> coo;
     coo.M = int(m); coo.N = int(n);
-    auto append = [&](int r, int c, float v) {
+    auto append = [&](int r, int c, Scalar v) {
         if (coo.vals.size() >= size_t(INT_MAX))
             throw std::runtime_error("Expanded MTX exceeds 32-bit nnz limit");
         coo.rows.push_back(r); coo.cols.push_back(c); coo.vals.push_back(v);
@@ -62,13 +66,13 @@ inline COO read_matrix_market_coo(const std::string& path) {
         if (entry >> extra) throw std::runtime_error("Extra fields in MTX entry");
         if (r < 1 || r > m || c < 1 || c > n)
             throw std::runtime_error("MTX row/column index out of range (expected one-based indices)");
-        if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
-            throw std::runtime_error("MTX value is not finite FP32");
+        if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<Scalar>::max())
+            throw std::runtime_error("MTX value is outside the supported scalar range");
         if (symmetry == "skew-symmetric" && r == c && value != 0)
             throw std::runtime_error("Skew-symmetric MTX diagonal must be zero");
-        append(int(r-1), int(c-1), float(value));
+        append(int(r-1), int(c-1), Scalar(value));
         if (symmetry != "general" && r != c)
-            append(int(c-1), int(r-1), float(symmetry == "symmetric" ? value : -value));
+            append(int(c-1), int(r-1), Scalar(symmetry == "symmetric" ? value : -value));
     }
     if (next_line()) throw std::runtime_error("Extra entries after declared MTX nnz");
     return coo;

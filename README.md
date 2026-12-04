@@ -10,81 +10,81 @@ VCSR-MC SpMM (sparse A * dense B = dense C) on AMD MI300A GPU
 
 This downloads the matrices listed in `bench300/corpus300.csv` from SuiteSparse into `matrices300/mtx/`.
 
-## 2. Build
+## 2. Reproduce
+
+Run this on a GPU node:
 
 ```bash
-./build.sh
+./reproduce_amd.sh
 ```
 
-This builds `build/spmm_vcsr`. The GPU target is detected with `rocminfo`; set `ARCH=gfx942` to choose it yourself.
+It does everything in one command:
 
-## 3. Run
+1. records the host, ROCm, compiler and rocSPARSE versions in `logs/`;
+2. builds `build/spmm_vcsr` for the GPU it finds (set `ARCH=gfx942` to choose);
+3. checks every kernel against a CPU reference on one matrix;
+4. runs the benchmark (`run.sh`) on all 300 matrices: 3 warm-up launches, then the median of
+   10 timed launches, in 3 fresh processes per matrix and kernel, with noisy matrices rerun;
+5. stops with an error if any result failed validation, and prints the speedups over rocSPARSE
+   row_split and nnz_split, overall and by matrix size.
+
+The defaults are O = 128, 256 and 512, T_k = 128 and 256, and S = `auto`. Options choose other
+values, for example the two configurations in `results/`:
 
 ```bash
-./run.sh
+./reproduce_amd.sh --O 128 --tileK 128
+./reproduce_amd.sh --O 256 --tileK 256
 ```
 
-Defaults:
-- kernels `rocsparse`, `rocsparse_fp16`, `vcsr_mc` and `vcsr_mc_fp32`;
-- rocSPARSE algorithms: hipSPARSE default, row_split, nnz_split and merge_path;
-- S = 32 (`--segw` accepts `16 32 48 64 96 128 auto`), T_k = 128 (`--tileK` accepts `16 32 64 128 256 512`), O = 128;
-- 3 warm-up launches, then the median of 10 timed launches;
-- 3 fresh processes per (matrix, kernel), with noisy matrices rerun.
+`./reproduce_amd.sh --help` lists every option. Results go to
+`results300_<tag>_S<S>T<T_k>_O<O>.csv` in this directory, one file per configuration.
 
-`./run.sh --help` lists every option.
+## 3. Charts
 
-For a single-command reproduction with ROCm/rocSPARSE provenance, FP64 CPU-oracle smoke check, strict zero-failure check, and size-bucketed + conversion cost summary
+The measured CSVs are in `results/`. To redraw the chart in `figures/` from them:
 
 ```bash
-./reproduce_amd.sh --matrices matrices300 --O "128 256 512" --segw auto --tileK "128 256"
+python3 figures/plot_speedup_opt.py results figures
 ```
 
-Every result is validated against hipSPARSE.
+## FP64 kernel
 
-Results go to `results300_MI300A_S32T128_O128.csv`, and the log to `logs/`. At the end the script prints speedup tables (orig_table.py), all at matched precision: vcsr_mc (FP16 A and B, FP32 accumulate and C) against rocSPARSE with FP16 inputs (rocsparse_fp16), and vcsr_mc_fp32 against FP32 rocSPARSE (rocsparse). There is one table per rocSPARSE algorithm (hipSPARSE default, row_split, nnz_split, merge_path) and one against the fastest algorithm per matrix.
-
-To time a single matrix:
+The FP64 kernel (`src/vcsr_mc_fp64.cu`) is work in progress. `--fp64` adds it, and FP64
+rocSPARSE, to a normal run:
 
 ```bash
-build/spmm_vcsr --mtx matrices300/mtx/enron.mtx --algo vcsr_mc,rocsparse_fp16 --O 128 --segw 32 --tileK 128 --warmup 3 --stat median
+./reproduce_amd.sh --fp64 --O 128 --tileK 128
 ```
 
-## 4. Full sweep and charts
+To time one matrix:
 
 ```bash
-sbatch -N1 --exclusive jobs/width_sweep.sh
-```
-
-This runs S = 16, 32, 48, 64 (one per GPU of a 4-GPU node), T_k = 128 and 256, and O = 64, 128, 256 and 512, writing one CSV per configuration. The O = 32 results come from `./run.sh --segw "16 32 48 64" --tileK 32 --O 32`.
-
-The measured CSVs are in `results/`. To redraw the two charts in `figures/` from them:
-
-```bash
-python3 figures/plot_speedup_bars.py results figures
+build/spmm_vcsr --mtx matrices300/mtx/enron.mtx --algo vcsr_mc_fp64,rocsparse_fp64 \
+    --rocsparse-alg row_split,nnz_split --O 128 --segw auto --tileK 128
 ```
 
 ## Files
 
 ```
-build.sh, CMakeLists.txt     build
+CMakeLists.txt               build
+reproduce_amd.sh             build, check, benchmark and summarize in one command
 get_matrices.sh              download the corpus
-run.sh                       the benchmark
+run.sh                       the benchmark (called by reproduce_amd.sh)
 bench300/run300.py           one process per (matrix, kernel) over the corpus
 rerun_noisy.py               reruns matrices whose repetitions disagree
 orig_table.py, analyze.py    speedup tables
-jobs/width_sweep.sh          the full sweep on one 4-GPU node
-figures/plot_speedup_bars.py the speedup charts in figures/
+figures/plot_speedup_opt.py  the speedup chart in figures/ (S = auto runs)
+figures/plot_speedup_bars.py speedup charts for fixed-S runs (best S per O)
 results/                     measured CSVs, one per configuration (results/README.md)
 bench300/corpus300.csv       the 300 SuiteSparse matrices
 src/vcsr_mc.cu               the VCSR-MC kernels (FP16, FP32) and format construction
+src/vcsr_mc_fp64.cu          the FP64 VCSR-MC kernel (work in progress)
+src/fp64_main.cpp            standalone FP64 driver (cmake --build build --target spmm_vcsr_fp64)
 src/kernels.cu               the rocSPARSE baselines: hipSPARSE default and native
-                             row_split, nnz_split, merge_path (FP32 and FP16 inputs)
+                             row_split, nnz_split, merge_path (FP32, FP16 inputs, FP64)
 src/main.cpp                 driver: runs, times and validates the kernels
 include/                     Matrix Market reader, CSR, binary CSR cache, RCM reordering,
-                             format struct
+                             format structs, FP64 kernel interface
 reference/vcsr_tc.cu         VCSR-TC (Tensor Core CUDA)
+ARCHITECTURE.md              format, kernels and measured results
 ```
-
-## To do
-
-* "**FP64:** Since most of our HPC users work in double precision, it would be interesting to understand where the FP64 issues or bottlenecks are for this algorithm."

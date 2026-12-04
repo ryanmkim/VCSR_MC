@@ -17,9 +17,12 @@ set(SPMM_SOURCES
   src/main.cpp
   src/kernels.cu
   src/vcsr_mc.cu
+  src/vcsr_mc_fp64.cu
 )
 
-set_source_files_properties(src/kernels.cu src/vcsr_mc.cu PROPERTIES LANGUAGE HIP)
+set_source_files_properties(src/kernels.cu src/vcsr_mc.cu src/vcsr_mc_fp64.cu PROPERTIES LANGUAGE HIP)
+# The FP64 kernel is built without the target's -ffast-math, as in its standalone build.
+set_source_files_properties(src/vcsr_mc_fp64.cu PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
 
 add_executable(spmm_vcsr ${SPMM_SOURCES})
 target_include_directories(spmm_vcsr PRIVATE include)
@@ -58,4 +61,16 @@ if(USE_ROCSPARSE)
   else()
     message(WARNING "hipSPARSE not found -- building without a vendor baseline")
   endif()
+endif()
+
+# The native-double MFMA target is opt-in; build it for gfx90a or gfx942.
+set_source_files_properties(src/vcsr_mc_fp64.cu PROPERTIES LANGUAGE HIP)
+add_executable(spmm_vcsr_fp64 EXCLUDE_FROM_ALL
+  src/fp64_main.cpp src/vcsr_mc.cu src/vcsr_mc_fp64.cu)
+target_include_directories(spmm_vcsr_fp64 PRIVATE include)
+target_compile_options(spmm_vcsr_fp64 PRIVATE -O3)
+target_link_libraries(spmm_vcsr_fp64 PRIVATE hip::device)
+if(OpenMP_CXX_FOUND)
+  target_compile_options(spmm_vcsr_fp64 PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-fopenmp>)
+  target_link_libraries(spmm_vcsr_fp64 PRIVATE OpenMP::OpenMP_CXX)
 endif()

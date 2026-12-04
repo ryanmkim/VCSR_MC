@@ -40,20 +40,27 @@ int choose_adaptive_segw(const CSR &csr, bool fp32, int O) {
     return O >= 256 ? 96 : 128;
 }
 
+// FP64 (--segw auto with vcsr_mc_fp64). PLACEHOLDER: the FP32 rule, until an FP64 rule
+// is fitted from the FP64 sweep (S 16..128 at O 32..512).
+int choose_adaptive_segw_fp64(const CSR &csr, int O) {
+    return choose_adaptive_segw(csr, true, O);
+}
+
 // Flat-array parallel CSR -> VCSR-MC format construction.
 // CSR rows have sorted column indices, so entries within each segment are already
 // contiguous and sorted by local column; no hash maps or per-row allocations are needed.
-VCSRMC csr_to_vcsr_mc(const CSR &csr, bool fp32, int segw) {
+template<class Scalar>
+static VcsrStorage<Scalar> pack_vcsr(const BasicCSR<Scalar>& csr, bool fp32, int segw, float scale) {
     if (segw != 16 && segw != 32 && segw != 48 && segw != 64 && segw != 96 && segw != 128)
         throw std::runtime_error("vcsr_mc supports segw in {16, 32, 48, 64, 96, 128}");
     const int bundle = 16;
 
-    VCSRMC V;
+    VcsrStorage<Scalar> V;
     V.M = csr.M; V.N = csr.N; V.segw = segw; V.bundle = bundle;
     V.fp32 = fp32;
-    V.scale = fp32 ? 1.0f : half_scale(csr);
+    V.scale = scale;
     const float inv_scale = 1.0f / V.scale;
-    const int S = (csr.N + segw - 1) / segw;
+    const int S = csr.N ? 1 + (csr.N - 1) / segw : 0;
     V.num_segments = S;
 
     struct SegRun { int row; int p_start; uint16_t len; };
@@ -141,7 +148,10 @@ VCSRMC csr_to_vcsr_mc(const CSR &csr, bool fp32, int segw) {
             t_ptr[gi + 1] = depth * bundle;
         }
     }
-    for (int g = 0; g < G; ++g) t_ptr[g + 1] += t_ptr[g];
+    for (int g = 0; g < G; ++g) {
+        if (t_ptr[g+1] > INT_MAX - t_ptr[g]) throw std::overflow_error("Packed VCSR exceeds 32-bit slot offsets");
+        t_ptr[g+1] += t_ptr[g];
+    }
 
     const int chunk = std::max(1, std::min(32, G / 4096));
     struct Item { int b, e; long long work; };
@@ -235,6 +245,14 @@ VCSRMC csr_to_vcsr_mc(const CSR &csr, bool fp32, int segw) {
     st.slot_fill = total_slots ? double(total_nnz) / double(total_slots) : 0.0;
     st.segs_per_row = nonempty_rows ? double(row_seg_pairs) / double(nonempty_rows) : 0.0;
     return V;
+}
+
+VCSRMC csr_to_vcsr_mc(const CSR& csr, bool fp32, int segw) {
+    return pack_vcsr(csr, fp32, segw, fp32 ? 1.f : half_scale(csr));
+}
+
+VcsrFp64 csr_to_vcsr_mc_fp64(const BasicCSR<double>& csr, int segw) {
+    return pack_vcsr(csr, true, segw, 1.f);
 }
 
 namespace vcsr_mc_dev {

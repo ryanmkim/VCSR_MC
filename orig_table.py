@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Speedup tables at matched precision: FP32 VCSR-MC kernels against FP32 rocSPARSE, and
-FP16-input VCSR-MC kernels against FP16-input rocSPARSE, for each rocSPARSE algorithm
+FP16-input VCSR-MC kernels against FP16-input rocSPARSE, FP64 VCSR-MC kernels against FP64
+rocSPARSE (when present), for each rocSPARSE algorithm
 and for the fastest algorithm per matrix.
 """
 import csv, sys
@@ -9,6 +10,7 @@ from analyze import load, median, geo_gstd
 
 VCSR16 = ['vcsr_mc']        # FP16 A and B, FP32 accumulate and C
 VCSR32 = ['vcsr_mc_fp32']   # FP32 throughout
+VCSR64 = ['vcsr_mc_fp64', 'vcsr_mc_fp64_staged']   # FP64 throughout (direct / LDS-staged B)
 # Matched precision only: FP16-input kernels against rocSPARSE with FP16 A and B (FP32
 # compute and C), FP32 kernels against FP32 rocSPARSE. One table per rocSPARSE algorithm,
 # then the fastest algorithm per matrix (analyze.load adds rocsparse[_fp16]_best).
@@ -16,7 +18,8 @@ NAMES = {'': 'hipSPARSE default (row-split)', '_row_split': 'native row_split',
          '_nnz_split': 'native nnz_split', '_merge_path': 'native merge_path',
          '_best': 'best rocSPARSE algorithm per matrix'}
 TABLES = [('rocsparse' + suf, VCSR32, f'FP32: over FP32 rocSPARSE {what}') for suf, what in NAMES.items()] + \
-         [('rocsparse_fp16' + suf, VCSR16, f'FP16 inputs: over FP16-input rocSPARSE {what}') for suf, what in NAMES.items()]
+         [('rocsparse_fp16' + suf, VCSR16, f'FP16 inputs: over FP16-input rocSPARSE {what}') for suf, what in NAMES.items()] + \
+         [('rocsparse_fp64' + suf, VCSR64, f'FP64: over FP64 rocSPARSE {what}') for suf, what in NAMES.items()]
 
 
 def config(path):

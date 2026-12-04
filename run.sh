@@ -19,6 +19,7 @@ and sweep every combination; each one writes its own CSV.
   --O <list>              dense columns of B and C                 [OS=128]
   --algos <list>          kernels, one process each                [ALGOS=rocsparse
                           rocsparse_fp16 vcsr_mc vcsr_mc_fp32]
+                          FP64 (opt-in): rocsparse_fp64 vcsr_mc_fp64 vcsr_mc_fp64_staged
   --rocsparse-alg <list>  rocSPARSE algorithms for the rocsparse kernels:
                           hipsparse row_split nnz_split merge_path [ROCSPARSE_ALG=all four]
   --reps <n>              fresh processes per (matrix, kernel)     [REPS=3]
@@ -93,7 +94,7 @@ export VCSR_MTX_CACHE
 mkdir -p logs
 NODE_CPUS=$(cat /sys/devices/system/node/node"$GPU"/cpulist 2>/dev/null)
 LOG="logs/run_${TAG}_$(date -u +%Y%m%dT%H%M%SZ).log"
-[ -x build/spmm_vcsr ] || { echo "build first: ./build.sh"; exit 1; }
+[ -x build/spmm_vcsr ] || { echo "build first: ./reproduce_amd.sh --build-only"; exit 1; }
 [ -d "$D/mtx" ]        || { echo "fetch first: ./get_matrices.sh"; exit 1; }
 {
   echo "### host: $(hostname)   $(date -u +%Y-%m-%dT%H:%M:%SZ)"

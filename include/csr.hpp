@@ -5,16 +5,20 @@
 #include <stdexcept>
 #include "mmio.hpp"
 
-struct CSR {
+template<class Scalar>
+struct BasicCSR {
 int M{0}, N{0}, nnz{0};
 std::vector<int> row_ptr; // size M+1
 std::vector<int> col; // size nnz
-std::vector<float> val; // size nnz
+std::vector<Scalar> val; // size nnz
 };
 
 
-inline CSR coo_to_csr(const COO &coo){
-CSR csr; csr.M=coo.M; csr.N=coo.N; csr.nnz=(int)coo.vals.size();
+using CSR = BasicCSR<float>;
+
+template<class Scalar>
+inline BasicCSR<Scalar> coo_to_csr(const MatrixMarketCOO<Scalar> &coo){
+BasicCSR<Scalar> csr; csr.M=coo.M; csr.N=coo.N; csr.nnz=(int)coo.vals.size();
 csr.row_ptr.assign(csr.M+1,0); csr.col.resize(csr.nnz); csr.val.resize(csr.nnz);
 for(int r: coo.rows) { if(r<0||r>=csr.M) throw std::runtime_error("row idx out of range"); csr.row_ptr[r+1]++; }
 for(int i=1;i<=csr.M;++i) csr.row_ptr[i]+=csr.row_ptr[i-1];
@@ -30,7 +34,7 @@ for(int r=0;r<csr.M;++r){
 int s=csr.row_ptr[r], e=csr.row_ptr[r+1];
 std::vector<int> idx(e-s); std::iota(idx.begin(), idx.end(), 0);
 std::sort(idx.begin(), idx.end(), [&](int a,int b){ return csr.col[s+a] < csr.col[s+b]; });
-std::vector<int> newc(e-s); std::vector<float> newv(e-s);
+std::vector<int> newc(e-s); std::vector<Scalar> newv(e-s);
 for(int i=0;i<e-s;++i){ newc[i]=csr.col[s+idx[i]]; newv[i]=csr.val[s+idx[i]]; }
 for(int i=0;i<e-s;++i){ csr.col[s+i]=newc[i]; csr.val[s+i]=newv[i]; }
 for(int i=s+1;i<e;++i) {

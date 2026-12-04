@@ -53,7 +53,7 @@ struct RocsparseContext {
 };
 
 RocsparseContext& rocsparse_context(int which = 0) {
-  static RocsparseContext ctxs[2];
+  static RocsparseContext ctxs[3];   // 0 = FP32, 1 = FP16 inputs, 2 = FP64
   RocsparseContext& ctx = ctxs[which];
   if (!ctx.handle) {
     ROCSPARSE_CHECK(hipsparseCreate(&ctx.handle));
@@ -211,6 +211,78 @@ float run_rocsparse_spmm_fp16(const int M, const int N, const int nnz,
   CUDA_CHECK(hipEventDestroy(b));
   return ms;
 }
+
+// FP64 A, B, compute and C (hipSPARSE default algorithm). Same protocol as the FP32 call:
+// descriptors, buffer and preprocess are reused while the operands do not change, and
+// the returned time is the SpMM call alone.
+float run_rocsparse_spmm_fp64(const int M, const int N, const int nnz,
+                             const int* d_rowptr, const int* d_col, const double* d_val,
+                             const double* dB, int O, double* dC, float* setup_ms)
+{
+  RocsparseContext& ctx = rocsparse_context(2);
+  const hipsparseSpMMAlg_t alg = HIPSPARSE_SPMM_ALG_DEFAULT;
+  const double alpha = 1.0, beta = 0.0;
+  const bool same = ctx.matA && ctx.key_rowptr == d_rowptr && ctx.key_col == d_col &&
+                    ctx.key_val == d_val && ctx.key_B == dB && ctx.key_C == dC &&
+                    ctx.key_M == M && ctx.key_N == N && ctx.key_nnz == nnz && ctx.key_O == O;
+  if (!same) {
+    if (ctx.matA) {
+      ROCSPARSE_CHECK(hipsparseDestroySpMat(ctx.matA));
+      ROCSPARSE_CHECK(hipsparseDestroyDnMat(ctx.matB));
+      ROCSPARSE_CHECK(hipsparseDestroyDnMat(ctx.matC));
+      ctx.matA = nullptr;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    ROCSPARSE_CHECK(hipsparseCreateCsr(&ctx.matA, M, N, nnz,
+                      (void*)d_rowptr, (void*)d_col, (void*)d_val,
+                      HIPSPARSE_INDEX_32I, HIPSPARSE_INDEX_32I,
+                      HIPSPARSE_INDEX_BASE_ZERO, HIP_R_64F));
+    ROCSPARSE_CHECK(hipsparseCreateDnMat(&ctx.matB, N, O, O, (void*)dB,
+                        HIP_R_64F, HIPSPARSE_ORDER_ROW));
+    ROCSPARSE_CHECK(hipsparseCreateDnMat(&ctx.matC, M, O, O, (void*)dC,
+                        HIP_R_64F, HIPSPARSE_ORDER_ROW));
+    size_t bufferSize = 0;
+    ROCSPARSE_THROW(hipsparseSpMM_bufferSize(ctx.handle,
+                            HIPSPARSE_OPERATION_NON_TRANSPOSE,
+                            HIPSPARSE_OPERATION_NON_TRANSPOSE,
+                            &alpha, ctx.matA, ctx.matB, &beta, ctx.matC,
+                            HIP_R_64F, alg, &bufferSize));
+    if (bufferSize > ctx.buffer_bytes) {
+      if (ctx.buffer) CUDA_CHECK(hipFree(ctx.buffer));
+      CUDA_CHECK(hipMalloc(&ctx.buffer, bufferSize));
+      ctx.buffer_bytes = bufferSize;
+    }
+    ROCSPARSE_THROW(hipsparseSpMM_preprocess(ctx.handle,
+                            HIPSPARSE_OPERATION_NON_TRANSPOSE,
+                            HIPSPARSE_OPERATION_NON_TRANSPOSE,
+                            &alpha, ctx.matA, ctx.matB, &beta, ctx.matC,
+                            HIP_R_64F, alg, ctx.buffer));
+    CUDA_CHECK(hipStreamSynchronize(ctx.stream));
+    ctx.setup_ms = std::chrono::duration<float, std::milli>(
+                       std::chrono::steady_clock::now() - t0).count();
+    ctx.key_rowptr = d_rowptr; ctx.key_col = d_col; ctx.key_val = d_val;
+    ctx.key_B = dB; ctx.key_C = dC;
+    ctx.key_M = M; ctx.key_N = N; ctx.key_nnz = nnz; ctx.key_O = O; ctx.key_alg = alg;
+  }
+  if (setup_ms) *setup_ms = ctx.setup_ms;
+
+  hipEvent_t a, b;
+  CUDA_CHECK(hipEventCreate(&a));
+  CUDA_CHECK(hipEventCreate(&b));
+  CUDA_CHECK(hipEventRecord(a, ctx.stream));
+  ROCSPARSE_THROW(hipsparseSpMM(ctx.handle,
+               HIPSPARSE_OPERATION_NON_TRANSPOSE,
+               HIPSPARSE_OPERATION_NON_TRANSPOSE,
+               &alpha, ctx.matA, ctx.matB, &beta, ctx.matC,
+               HIP_R_64F, alg, ctx.buffer));
+  CUDA_CHECK(hipEventRecord(b, ctx.stream));
+  CUDA_CHECK(hipEventSynchronize(b));
+  float ms = 0.f;
+  CUDA_CHECK(hipEventElapsedTime(&ms, a, b));
+  CUDA_CHECK(hipEventDestroy(a));
+  CUDA_CHECK(hipEventDestroy(b));
+  return ms;
+}
 #ifdef HAVE_ROCSPARSE_NATIVE
 // Native rocsparse_spmm with an explicit CSR algorithm. hipSPARSE maps every CSR value
 // to row-split, so nnz-split and merge-path are reachable only here.
@@ -306,6 +378,82 @@ float run_rocsparse_native_spmm(int alg_id, bool fp16, const int M, const int N,
   CUDA_CHECK(hipEventRecord(a, ctx.stream));
   NATIVE_THROW(rocsparse_spmm(ctx.handle, op, op, &alpha, ctx.matA, ctx.matB, &beta, ctx.matC,
                               compute, alg, rocsparse_spmm_stage_compute, &bytes, ctx.buffer));
+  CUDA_CHECK(hipEventRecord(b, ctx.stream));
+  CUDA_CHECK(hipEventSynchronize(b));
+  float ms = 0.f;
+  CUDA_CHECK(hipEventElapsedTime(&ms, a, b));
+  CUDA_CHECK(hipEventDestroy(a));
+  CUDA_CHECK(hipEventDestroy(b));
+  return ms;
+}
+
+// FP64 A, B, compute and C through native rocsparse_spmm. alg: 0 = row_split,
+// 1 = nnz_split, 2 = merge_path. Same setup and timing protocol as the call above.
+float run_rocsparse_native_spmm_fp64(int alg_id, const int M, const int N, const int nnz,
+                                     const int* d_rowptr, const int* d_col, const double* d_val,
+                                     const double* dB, int O, double* dC, float* setup_ms)
+{
+  if (alg_id < 0 || alg_id > 2) throw std::runtime_error("unknown native rocSPARSE algorithm");
+  static NativeContext ctxs[3];
+  NativeContext& ctx = ctxs[alg_id];
+  if (!ctx.handle) {
+    NATIVE_THROW(rocsparse_create_handle(&ctx.handle));
+    CUDA_CHECK(hipStreamCreate(&ctx.stream));
+    NATIVE_THROW(rocsparse_set_stream(ctx.handle, ctx.stream));
+  }
+  const rocsparse_spmm_alg alg = alg_id == 0 ? rocsparse_spmm_alg_csr_row_split
+                               : alg_id == 1 ? rocsparse_spmm_alg_csr_nnz_split
+                               :               rocsparse_spmm_alg_csr_merge_path;
+  const rocsparse_datatype type = rocsparse_datatype_f64_r;
+  const rocsparse_operation op = rocsparse_operation_none;
+  const double alpha = 1.0, beta = 0.0;
+
+  const bool same = ctx.matA && ctx.key_rowptr == d_rowptr && ctx.key_col == d_col &&
+                    ctx.key_val == d_val && ctx.key_B == dB && ctx.key_C == dC &&
+                    ctx.key_M == M && ctx.key_N == N && ctx.key_nnz == nnz && ctx.key_O == O;
+  if (!same) {
+    if (ctx.matA) {
+      NATIVE_THROW(rocsparse_destroy_spmat_descr(ctx.matA));
+      NATIVE_THROW(rocsparse_destroy_dnmat_descr(ctx.matB));
+      NATIVE_THROW(rocsparse_destroy_dnmat_descr(ctx.matC));
+      ctx.matA = nullptr;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    NATIVE_THROW(rocsparse_create_csr_descr(&ctx.matA, M, N, nnz,
+                     (void*)d_rowptr, (void*)d_col, (void*)d_val,
+                     rocsparse_indextype_i32, rocsparse_indextype_i32,
+                     rocsparse_index_base_zero, type));
+    NATIVE_THROW(rocsparse_create_dnmat_descr(&ctx.matB, N, O, O, (void*)dB, type,
+                                              rocsparse_order_row));
+    NATIVE_THROW(rocsparse_create_dnmat_descr(&ctx.matC, M, O, O, (void*)dC, type,
+                                              rocsparse_order_row));
+    size_t bytes = 0;
+    NATIVE_THROW(rocsparse_spmm(ctx.handle, op, op, &alpha, ctx.matA, ctx.matB, &beta, ctx.matC,
+                                type, alg, rocsparse_spmm_stage_buffer_size, &bytes, nullptr));
+    if (bytes > ctx.buffer_bytes) {
+      if (ctx.buffer) CUDA_CHECK(hipFree(ctx.buffer));
+      CUDA_CHECK(hipMalloc(&ctx.buffer, bytes));
+      ctx.buffer_bytes = bytes;
+    }
+    if (!ctx.buffer) { CUDA_CHECK(hipMalloc(&ctx.buffer, 256)); ctx.buffer_bytes = 256; }
+    NATIVE_THROW(rocsparse_spmm(ctx.handle, op, op, &alpha, ctx.matA, ctx.matB, &beta, ctx.matC,
+                                type, alg, rocsparse_spmm_stage_preprocess, &bytes, ctx.buffer));
+    CUDA_CHECK(hipStreamSynchronize(ctx.stream));
+    ctx.setup_ms = std::chrono::duration<float, std::milli>(
+                       std::chrono::steady_clock::now() - t0).count();
+    ctx.key_rowptr = d_rowptr; ctx.key_col = d_col; ctx.key_val = d_val;
+    ctx.key_B = dB; ctx.key_C = dC;
+    ctx.key_M = M; ctx.key_N = N; ctx.key_nnz = nnz; ctx.key_O = O;
+  }
+  if (setup_ms) *setup_ms = ctx.setup_ms;
+
+  hipEvent_t a, b;
+  CUDA_CHECK(hipEventCreate(&a));
+  CUDA_CHECK(hipEventCreate(&b));
+  size_t bytes = ctx.buffer_bytes;
+  CUDA_CHECK(hipEventRecord(a, ctx.stream));
+  NATIVE_THROW(rocsparse_spmm(ctx.handle, op, op, &alpha, ctx.matA, ctx.matB, &beta, ctx.matC,
+                              type, alg, rocsparse_spmm_stage_compute, &bytes, ctx.buffer));
   CUDA_CHECK(hipEventRecord(b, ctx.stream));
   CUDA_CHECK(hipEventSynchronize(b));
   float ms = 0.f;

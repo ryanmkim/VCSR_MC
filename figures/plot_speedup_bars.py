@@ -10,6 +10,9 @@ OUT = sys.argv[2] if len(sys.argv) > 2 else 'figures'
 KERNELS = [
     ('vcsr_mc', 'rocsparse_fp16', 'vcsr_mc (FP16 inputs) vs FP16 rocSPARSE', 'speedup_vcsr_mc_vs_rowsplit_nnzsplit'),
     ('vcsr_mc_fp32', 'rocsparse', 'vcsr_mc_fp32 vs FP32 rocSPARSE', 'speedup_vcsr_mc_fp32_vs_rowsplit_nnzsplit'),
+    ('vcsr_mc_fp64', 'rocsparse_fp64', 'vcsr_mc_fp64 vs FP64 rocSPARSE', 'speedup_vcsr_mc_fp64_vs_rowsplit_nnzsplit'),
+    ('vcsr_mc_fp64_staged', 'rocsparse_fp64', 'vcsr_mc_fp64_staged vs FP64 rocSPARSE',
+     'speedup_vcsr_mc_fp64_staged_vs_rowsplit_nnzsplit'),
 ]
 ALGS = [('_row_split', 'rocSPARSE row_split', '#2a78d6'), ('_nnz_split', 'rocSPARSE nnz_split', '#eb6834')]
 INK, INK2, GRID, SURF = '#0b0b0b', '#52514e', '#e4e3df', '#fcfcfb'
@@ -21,7 +24,7 @@ def times(path):
         if r.get('validation', 'pass') != 'pass':
             continue
         m = os.path.basename(r['mtx']).replace('.mtx', '')
-        reps.setdefault(m, {}).setdefault(r['algo'], []).append(float(r['ms_mean']))
+        reps.setdefault(m, {}).setdefault(r['algo'], []).append(float(r['ms_median']))
     return {m: {a: statistics.median(v) for a, v in d.items()} for m, d in reps.items()}
 
 
@@ -33,7 +36,10 @@ configs = {}
 for f in glob.glob(os.path.join(RES, 'results300_*_S*T*_O*.csv')):
     if re.search(r'_(raw|rerun|rerun_corpus)\.csv$', f):
         continue
-    S, Tk, O = map(int, re.search(r'_S(\d+)T(\d+)_O(\d+)\.csv$', f).groups())
+    m = re.search(r'_S(\d+)T(\d+)_O(\d+)\.csv$', f)
+    if not m:   # S=auto runs (results300_*_SautoT*): drawn by plot_speedup_opt.py
+        continue
+    S, Tk, O = map(int, m.groups())
     configs[(O, S, Tk)] = times(f)
 if not configs:
     sys.exit(f'no results CSVs in {RES}')
@@ -54,6 +60,8 @@ for v, base, title, stem in KERNELS:
                 if (suf, O) not in best or g > best[(suf, O)][0]:
                     best[(suf, O)] = (g, S, Tk, sum(t[m][base + suf] > t[m][v] for m in ms), len(ms))
     Os = [O for O in OS if all((suf, O) in best for suf, _, _ in ALGS)]
+    if not Os:   # kernel or its baseline not in these results (e.g. FP64 not run)
+        continue
 
     fig, ax = plt.subplots(figsize=(9, 4.8), facecolor=SURF)
     ax.set_facecolor(SURF)

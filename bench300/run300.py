@@ -5,8 +5,8 @@
 One process per (matrix, algo). Each is passed --mtx/--algo/--csv plus the
 arguments in EXTRA, which run.sh sets to --O, --tileK, --segw, --repeat, --warmup,
 --stat and --rocsparse-alg; anything not in EXTRA stays at the binary's
-own default. A `rocsparse` or `rocsparse_fp16` process writes one row per
---rocsparse-alg value.
+own default. A `rocsparse`, `rocsparse_fp16` or `rocsparse_fp64` process writes one row
+per --rocsparse-alg value.
 
 REPS=<n> (default 1) runs every (matrix, algo group) n times, each in a fresh
 process, and tags rows with `rep`. analyze.py takes the per-matrix median, so a

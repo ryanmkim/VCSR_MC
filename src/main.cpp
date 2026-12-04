@@ -14,11 +14,14 @@
 #include <cmath>
 #include <chrono>
 #include <random>
+#include <cstdint>
+#include <type_traits>
 #include <getopt.h>
 #include "mmio.hpp"
 #include "csr.hpp"
 #include "csr_cache.hpp"
 #include "vcsr_formats.hpp"
+#include "vcsr_mc_fp64.hpp"
 #include "reorder.hpp"
 
 float run_rocsparse_spmm(const int M, const int N, const int nnz,
@@ -28,10 +31,16 @@ float run_rocsparse_spmm(const int M, const int N, const int nnz,
 float run_rocsparse_spmm_fp16(const int M, const int N, const int nnz,
                              const int* d_rowptr, const int* d_col, const void* d_val16,
                              const void* dB16, int O, float* dC, float scale, float* setup_ms);
+float run_rocsparse_spmm_fp64(const int M, const int N, const int nnz,
+                             const int* d_rowptr, const int* d_col, const double* d_val,
+                             const double* dB, int O, double* dC, float* setup_ms);
 #ifdef HAVE_ROCSPARSE_NATIVE
 float run_rocsparse_native_spmm(int alg_id, bool fp16, const int M, const int N, const int nnz,
                                 const int* d_rowptr, const int* d_col, const void* d_val,
                                 const void* dB, int O, float* dC, float alpha, float* setup_ms);
+float run_rocsparse_native_spmm_fp64(int alg_id, const int M, const int N, const int nnz,
+                                     const int* d_rowptr, const int* d_col, const double* d_val,
+                                     const double* dB, int O, double* dC, float* setup_ms);
 #endif
 float half_scale(const CSR &csr);
 
@@ -46,14 +55,19 @@ static void usage() {
 "  rocsparse_fp16        FP16 A and B, FP32 compute and C, one row per --rocsparse-alg value\n"
 "  vcsr_mc               VCSR-MC, FP16 A and B in LDS, FP16 MFMA, FP32 accumulate and C\n"
 "  vcsr_mc_fp32          VCSR-MC, FP32 operands and FP32 MFMA\n"
+"  rocsparse_fp64        FP64 vendor baseline, one row per --rocsparse-alg value\n"
+"  vcsr_mc_fp64          VCSR-MC, FP64 operands and FP64 MFMA, B read directly into registers\n"
+"  vcsr_mc_fp64_staged   VCSR-MC FP64, B staged through LDS 8 rows at a time\n"
+"  (FP64 kernels run on the FP32 matrix values and B widened to double, so every\n"
+"   precision sees the same operands; the widening is not timed.)\n"
 "\n"
 "Options (default in brackets):\n"
 "  --O <n>                     dense columns of B and C [128]\n"
 "  --segw <S>                  VCSR segment width: 16, 32, 48, 64, 96, 128, auto [32]\n"
 "  --tileK, --tile-cols <T>    output columns per block: 16, 32, 64, 128, 256, 512 [128]\n"
 "  --rocsparse-alg <list>      hipsparse, row_split, nnz_split, merge_path, all [hipsparse]\n"
-"                              rows are named rocsparse[_fp16] for hipsparse and\n"
-"                              rocsparse[_fp16]_<alg> for the native algorithms\n"
+"                              rows are named rocsparse[_fp16|_fp64] for hipsparse and\n"
+"                              rocsparse[_fp16|_fp64]_<alg> for the native algorithms\n"
 "  --repeat <n>                timed launches [10]\n"
 "  --warmup <n>                discarded launches before timing [3]\n"
 "  --stat mean|median          reduction of the timed launches reported as ms [median]\n"
@@ -151,7 +165,8 @@ static int benchmark_main(int argc, char** argv) {
     }
     const std::vector<std::string> algorithms = {
         "all", "rocsparse", "rocsparse_fp16",
-        "vcsr_mc", "vcsr_mc_fp32"
+        "vcsr_mc", "vcsr_mc_fp32",
+        "rocsparse_fp64", "vcsr_mc_fp64", "vcsr_mc_fp64_staged"
     };
     auto split = [](const std::string& text) {
         std::vector<std::string> out;
@@ -192,7 +207,7 @@ static int benchmark_main(int argc, char** argv) {
     if (check != "cpu" && check != "rocsparse" && check != "none")
         throw std::runtime_error("Unknown reference: " + check);
 #ifndef HAVE_ROCSPARSE
-    if (chosen("rocsparse") || check == "rocsparse")
+    if (chosen("rocsparse") || chosen("rocsparse_fp64") || check == "rocsparse")
         throw std::runtime_error("rocSPARSE was disabled at build time");
 #endif
     if (mtx.empty() || optind != argc) { usage(); return 2; }
@@ -258,6 +273,26 @@ static int benchmark_main(int argc, char** argv) {
     hipStream_t st;
     CUDA_CHECK(hipStreamCreate(&st));
 
+    // FP64 operands: the FP32 values of A and B widened to double (exact), allocated only
+    // when an FP64 kernel runs. A user with FP64 data would already hold these, so the
+    // widening is outside every timed and reported interval.
+    const bool need_fp64 = run_all || chosen("rocsparse_fp64") || chosen("vcsr_mc_fp64") ||
+                           chosen("vcsr_mc_fp64_staged");
+    const size_t bytesB64 = elementsB * sizeof(double), bytesC64 = elementsC * sizeof(double);
+    BasicCSR<double> csr64;
+    double *dB64 = nullptr, *dC64 = nullptr, *d_val64 = nullptr;
+    if (need_fp64) {
+        csr64.M = csr.M; csr64.N = csr.N; csr64.nnz = csr.nnz;
+        csr64.row_ptr = csr.row_ptr; csr64.col = csr.col;
+        csr64.val.assign(csr.val.begin(), csr.val.end());
+        const std::vector<double> hB64(hB.begin(), hB.end());
+        CUDA_CHECK(hipMalloc(&dB64, std::max<size_t>(bytesB64, sizeof(double))));
+        CUDA_CHECK(hipMalloc(&dC64, std::max<size_t>(bytesC64, sizeof(double))));
+        CUDA_CHECK(hipMalloc(&d_val64, sizeof(double) * std::max(csr.nnz, 1)));
+        if (csr.nnz) CUDA_CHECK(hipMemcpy(d_val64, csr64.val.data(), sizeof(double) * csr.nnz, hipMemcpyHostToDevice));
+        CUDA_CHECK(hipMemcpy(dB64, hB64.data(), bytesB64, hipMemcpyHostToDevice));
+    }
+
     std::vector<double> reference;
     if (check != "none") reference.assign(elementsC, 0.0);
     if (check == "cpu") {
@@ -277,6 +312,23 @@ static int benchmark_main(int argc, char** argv) {
 #endif
     for (double v : reference)
         if (!std::isfinite(v)) throw std::runtime_error("Reference contains non-finite values");
+    // FP64 kernels need an FP64 reference. The CPU reference already is one (products of
+    // FP32 values are exact in double, sums are in double). The rocSPARSE reference above
+    // is FP32, so FP64 kernels are checked against FP64 rocSPARSE instead.
+    std::vector<double> reference64;
+#ifdef HAVE_ROCSPARSE
+    if (need_fp64 && check == "rocsparse") {
+        reference64.assign(elementsC, 0.0);
+        if (csr.nnz) {
+            CUDA_CHECK(hipMemset(dC64, 0, bytesC64));
+            run_rocsparse_spmm_fp64(csr.M, csr.N, csr.nnz, d_rowptr, d_col, d_val64, dB64, O, dC64, nullptr);
+            CUDA_CHECK(hipMemcpy(reference64.data(), dC64, bytesC64, hipMemcpyDeviceToHost));
+        }
+        for (double v : reference64)
+            if (!std::isfinite(v)) throw std::runtime_error("FP64 reference contains non-finite values");
+    }
+#endif
+    const std::vector<double>& ref64 = reference64.empty() ? reference : reference64;
     if (csv)
         printf("gpu,sm,mtx,O,segw,bundle,tileK,repeat,algo,ms,gflops,validation,rel_l2,setup_ms,ms_mean,ms_median,convert_ms,upload_ms,"
                "groups,items,chunk,padded_slots,nnz_vcsr,useful_frac,slot_fill,segs_per_row\n");
@@ -293,11 +345,14 @@ static int benchmark_main(int argc, char** argv) {
     };
     auto measure = [&](const std::string& name, const std::function<void(float&)>& run,
                        const float& setup_ms, float convert_ms = 0.f, float upload_ms = 0.f,
-                       const VCSRMCStats* stats = nullptr) {
+                       const VCSRMCStats* stats = nullptr, bool fp64 = false) {
+        void* const out = fp64 ? static_cast<void*>(dC64) : static_cast<void*>(dC);
+        const size_t out_bytes = fp64 ? bytesC64 : bytesC;
         auto iterate = [&]() {
             // Fill C with NaN (0xFF) when nnz > 0 so neither rocSPARSE (beta=0) nor VCSR
             // (which must zero C inside its timed interval) can pass vacuously on stale data.
-            CUDA_CHECK(hipMemsetAsync(dC, csr.nnz ? 0xFF : 0, bytesC, st));
+            // All-ones bytes are a NaN in FP32 and in FP64.
+            CUDA_CHECK(hipMemsetAsync(out, csr.nnz ? 0xFF : 0, out_bytes, st));
             CUDA_CHECK(hipStreamSynchronize(st));
             float ms = 0;
             if (csr.nnz) run(ms);
@@ -312,20 +367,32 @@ static int benchmark_main(int argc, char** argv) {
         double rel_l2 = 0;
         bool failed = false;
         if (check != "none") {
-            std::vector<float> result(elementsC);
-            CUDA_CHECK(hipMemcpy(result.data(), dC, bytesC, hipMemcpyDeviceToHost));
             double error2 = 0, reference2 = 0;
             int nonfinite_cnt = 0;
-            const size_t nres = result.size();
-            #pragma omp parallel for schedule(static) reduction(+:error2,reference2,nonfinite_cnt) if(nres >= 100000)
-            for (size_t i = 0; i < nres; ++i) {
-                if (!std::isfinite(result[i])) {
-                    nonfinite_cnt += 1;
-                } else {
-                    const double error = double(result[i]) - reference[i];
-                    error2 += error * error;
-                    reference2 += reference[i] * reference[i];
+            auto compare = [&](const auto& result, const std::vector<double>& ref) {
+                const size_t nres = result.size();
+                double e2 = 0, r2 = 0;   // locals: OpenMP reductions on lambda captures are not portable
+                int nf = 0;
+                #pragma omp parallel for schedule(static) reduction(+:e2,r2,nf) if(nres >= 100000)
+                for (size_t i = 0; i < nres; ++i) {
+                    if (!std::isfinite(result[i])) {
+                        nf += 1;
+                    } else {
+                        const double error = double(result[i]) - ref[i];
+                        e2 += error * error;
+                        r2 += ref[i] * ref[i];
+                    }
                 }
+                error2 = e2; reference2 = r2; nonfinite_cnt = nf;
+            };
+            if (fp64) {
+                std::vector<double> result(elementsC);
+                CUDA_CHECK(hipMemcpy(result.data(), dC64, bytesC64, hipMemcpyDeviceToHost));
+                compare(result, ref64);
+            } else {
+                std::vector<float> result(elementsC);
+                CUDA_CHECK(hipMemcpy(result.data(), dC, bytesC, hipMemcpyDeviceToHost));
+                compare(result, reference);
             }
             const bool nonfinite = nonfinite_cnt > 0;
             if (nonfinite && !lenient)
@@ -334,8 +401,12 @@ static int benchmark_main(int argc, char** argv) {
             rel_l2 = norm > 0 ? error / norm : error;
             if (nonfinite) { rel_l2 = INFINITY; failed = true; }
             const bool half = name == "vcsr_mc" || name.compare(0, 14, "rocsparse_fp16") == 0;
-            const double tolerance = (half ? 3e-3 : 1e-4) * norm + 1e-5 * std::sqrt(double(elementsC));
-            if (!nonfinite && (error > tolerance || rel_l2 > (half ? 1e-1 : 1e-2))) {
+            // FP64: only summation order differs from the FP64 reference (about 1e-16 relative).
+            const double rel_tol = fp64 ? 1e-10 : half ? 3e-3 : 1e-4;
+            const double abs_tol = fp64 ? 1e-12 : 1e-5;
+            const double rel_max = fp64 ? 1e-10 : half ? 1e-1 : 1e-2;
+            const double tolerance = rel_tol * norm + abs_tol * std::sqrt(double(elementsC));
+            if (!nonfinite && (error > tolerance || rel_l2 > rel_max)) {
                 if (!lenient)
                     throw std::runtime_error(name + ": correctness check failed, rel_l2=" + std::to_string(rel_l2));
                 failed = true;
@@ -427,6 +498,21 @@ static int benchmark_main(int argc, char** argv) {
         }
         CUDA_CHECK(hipFree(d_val16)); CUDA_CHECK(hipFree(dB16));
     }
+    if (selected("rocsparse_fp64")) for (const int alg : rocsparse_algs) {
+        float rocsparse_setup = 0.f;
+        const std::string name = rocsparse_name("rocsparse_fp64", alg);
+        guarded(alg, name, [&] { measure(name, [&](float& ms) {
+#ifdef HAVE_ROCSPARSE_NATIVE
+            if (alg != 0) {
+                ms = run_rocsparse_native_spmm_fp64(alg - 1, csr.M, csr.N, csr.nnz, d_rowptr, d_col,
+                                                    d_val64, dB64, O, dC64, &rocsparse_setup);
+                return;
+            }
+#endif
+            ms = run_rocsparse_spmm_fp64(csr.M, csr.N, csr.nnz, d_rowptr, d_col, d_val64, dB64, O, dC64,
+                                         &rocsparse_setup);
+        }, rocsparse_setup, 0.f, 0.f, nullptr, true); });
+    }
 #endif
     for (const bool fp32 : {false, true}) {
         const std::string name = fp32 ? "vcsr_mc_fp32" : "vcsr_mc";
@@ -458,9 +544,54 @@ static int benchmark_main(int argc, char** argv) {
         if (dB16) CUDA_CHECK(hipFree(dB16));
         destroy_vcsr_mc_device(st);
     }
+    // FP64 VCSR-MC (src/vcsr_mc_fp64.cu). Same protocol as the FP16/FP32 kernels: format
+    // construction is convert_ms, the upload of the format is upload_ms, and the timed
+    // interval covers launch_vcsr_mc_fp64, which clears C and runs the kernel.
+    for (const bool staged : {false, true}) {
+        const std::string name = staged ? "vcsr_mc_fp64_staged" : "vcsr_mc_fp64";
+        if (!selected(name.c_str())) continue;
+        const int eff_segw = segw_auto ? choose_adaptive_segw_fp64(csr, O) : segw;
+        VcsrFp64 V;
+        const float convert = wall_ms([&] { V = csr_to_vcsr_mc_fp64(csr64, eff_segw); });
+        std::vector<void*> owned;
+        auto up = [&](auto** dst, const auto& s) {
+            using T = typename std::decay_t<decltype(s)>::value_type;
+            CUDA_CHECK(hipMalloc(dst, sizeof(T) * std::max<size_t>(s.size(), 1)));
+            if (!s.empty()) CUDA_CHECK(hipMemcpy(*dst, s.data(), sizeof(T) * s.size(), hipMemcpyHostToDevice));
+            owned.push_back(*dst);
+        };
+        int *gbeg = nullptr, *gend = nullptr, *gptr = nullptr, *depth = nullptr, *seg = nullptr, *rows = nullptr;
+        uint8_t* lcol = nullptr;
+        double* val = nullptr;
+        const float upload = wall_ms([&] {
+            up(&gbeg, V.item_gbeg); up(&gend, V.item_gend); up(&gptr, V.group_ptr);
+            up(&depth, V.group_depth); up(&seg, V.group_seg_base); up(&rows, V.group_rows);
+            up(&lcol, V.lcol); up(&val, V.val);
+        });
+        const VcsrFp64View view{gbeg, gend, gptr, depth, seg, rows, lcol, val,
+                                csr.M, csr.N, int(V.item_gbeg.size()), eff_segw};
+        const VcsrFp64BLoad load = staged ? VcsrFp64BLoad::staged : VcsrFp64BLoad::direct;
+        hipEvent_t t0, t1;
+        CUDA_CHECK(hipEventCreate(&t0)); CUDA_CHECK(hipEventCreate(&t1));
+        const int saved_segw = segw;
+        segw = eff_segw;
+        measure(name, [&](float& ms) {
+            CUDA_CHECK(hipEventRecord(t0, st));
+            CUDA_CHECK(launch_vcsr_mc_fp64(view, dB64, dC64, O, tileK, load, st));
+            CUDA_CHECK(hipEventRecord(t1, st));
+            CUDA_CHECK(hipEventSynchronize(t1));
+            CUDA_CHECK(hipEventElapsedTime(&ms, t0, t1));
+        }, convert + upload, convert, upload, &V.stats, true);
+        segw = saved_segw;
+        CUDA_CHECK(hipEventDestroy(t0)); CUDA_CHECK(hipEventDestroy(t1));
+        for (void* p : owned) CUDA_CHECK(hipFree(p));
+    }
     CUDA_CHECK(hipStreamDestroy(st));
     CUDA_CHECK(hipFree(dB)); CUDA_CHECK(hipFree(dC));
     CUDA_CHECK(hipFree(d_rowptr)); CUDA_CHECK(hipFree(d_col)); CUDA_CHECK(hipFree(d_val));
+    if (dB64) CUDA_CHECK(hipFree(dB64));
+    if (dC64) CUDA_CHECK(hipFree(dC64));
+    if (d_val64) CUDA_CHECK(hipFree(d_val64));
     return 0;
 }
 

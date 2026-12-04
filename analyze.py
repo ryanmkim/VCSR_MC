@@ -7,8 +7,10 @@ import csv, math, collections
 ALGS = ['row_split', 'nnz_split', 'merge_path']
 ROCSPARSE_FP32 = ['rocsparse'] + ['rocsparse_' + a for a in ALGS]
 ROCSPARSE_FP16 = ['rocsparse_fp16'] + ['rocsparse_fp16_' + a for a in ALGS]
+ROCSPARSE_FP64 = ['rocsparse_fp64'] + ['rocsparse_fp64_' + a for a in ALGS]
 # Synthetic per-matrix baselines added by load(): the fastest of each family.
-BEST = {'rocsparse_best': ROCSPARSE_FP32, 'rocsparse_fp16_best': ROCSPARSE_FP16}
+BEST = {'rocsparse_best': ROCSPARSE_FP32, 'rocsparse_fp16_best': ROCSPARSE_FP16,
+        'rocsparse_fp64_best': ROCSPARSE_FP64}
 
 
 def median(v):
